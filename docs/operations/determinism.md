@@ -77,7 +77,10 @@ are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
 On SM120 (cc 12.0), the BF16 blk64 forward with `kv_splits=4` supports
 bitwise replay and batch invariance of O and LSE at a fixed split count
 for the tested configurations. Different split counts can round differently.
-SM120 BSA backward is unsupported.
+SM120 BSA backward supports blk64 and blk128. Neither bitwise replay
+nor batch invariance is guaranteed. Multiple tasks can accumulate dQ
+with FP32 atomic additions. A single query group writes dK and dV
+directly, while multiple groups also reduce dK and dV atomically.
 
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
@@ -203,7 +206,7 @@ arbitrary user callbacks.
 | `DSA.dense_indexer_backward_wrapper` | bprop | BF16 Q/K/weights; BF16 or FP32 dK | Unverified | Not guaranteed | Not guaranteed |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | BF16 | Supported | Supported (cc 10.3 verified; cc 10.0 unverified) | Unverified |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | FP16 | Supported | Unsupported (the SM100/SM103 blk64 forward serves BF16 only) | Unverified |
-| `block_sparse_attention_backward` (blk64, `sparse_block_size=64`; the default route and, on SM90, the `metadata=` route of `block_sparse_attention_backward_metadata`) | bprop | BF16 | Not guaranteed | Not guaranteed (cc 10.3 measured; cc 10.0 unverified; the prepared route is SM90-only) | Unverified |
+| `block_sparse_attention_backward` (blk64, `sparse_block_size=64`; the default route and, on SM90, the `metadata=` route of `block_sparse_attention_backward_metadata`) | bprop | BF16 | Not guaranteed | Not guaranteed (prepared metadata unavailable on SM100/103) | Unverified |
 | `pygraph.custom_reduction` with `reduction_modifiers.argmax/argmin` (Torch finite-value rule; index output) | fprop | FP16, BF16, FP32 values; INT32 indices | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.custom_reduction` with a direct FLOAT ADD body (sum output) | fprop | FP32 | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.sdpa`, FROST SM90 paged MLA decode (D576/V512, page 64, fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Supported (tested H100 configurations) | Unsupported for this owner | Unsupported for this owner |
@@ -1251,8 +1254,8 @@ for replay, batch-invariance, and stress-test results.
   the single-group route accumulate in a call-dependent order. dQ, dK and dV
   are therefore not repeatable on any route, as `bsa.md` documents for its FP32
   atomics; an empty query block's dQ is zero. One narrow, verified exception on
-  SM90: with prepared metadata (`block_sparse_attention_backward_metadata`,
-  SM90 only) the single-group, whole-block route builds its CSR once and its dK
+  SM90: with prepared metadata (`block_sparse_attention_backward_metadata`)
+  the single-group, whole-block route builds its CSR once and its dK
   and dV replay bitwise while dQ still differs; this does not raise the row's
   status. GQA/MQA, head dimensions 64 and 96, BSHD, the blk128 paths, KPage and
   FP8 are outside these rows.
@@ -1260,8 +1263,8 @@ for replay, batch-invariance, and stress-test results.
 
 Linear-attention backends other than FROST and SM90 `gdn_hopper_cuda`, FP16 indexer inputs, MXFP4, paged indexer,
 separate Top-K generation, THD dense indexer backward, score recompute,
-pooled DSA, distributed execution, and the block-sparse attention blk128,
-KPage and FP8 paths are outside this status page's scope.
+pooled DSA, distributed execution, and the block-sparse attention KPage and FP8 paths
+are outside this status page's scope. The table excludes blk128 BSA.
 
 See the [test report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md)
 for the covered configurations, validation runtimes, and supporting measurements.

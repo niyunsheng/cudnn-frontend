@@ -134,7 +134,7 @@ def supported_block_size(*, backward: bool = False) -> int:
     if not torch.cuda.is_available():
         pytest.skip("block sparse attention tests require CUDA")
     major, _ = torch.cuda.get_device_capability()
-    supported = {9, 10, 11} if backward else {9, 10, 11, 12}
+    supported = {9, 10, 11, 12}
     if major not in supported:
         direction = "backward" if backward else "forward"
         pytest.skip(f"block sparse attention {direction} is not supported on SM{major}x")

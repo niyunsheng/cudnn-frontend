@@ -406,6 +406,55 @@ def test_backward_sm90_blk128_host_entry_rejects_q_block_count(monkeypatch, q_bl
 
 
 @pytest.mark.L0
+def test_sm120_backward_dsl_gate(monkeypatch):
+    ops = import_bsa(families=(12,), reason="SM120 backward DSL gate")
+    from cudnn.frost import buffers
+
+    ids = torch.zeros((1, 1, 1, 1), dtype=torch.int32, device="cuda")
+    q = torch.zeros((1, 1, 1, 128), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((1, 1, 1), dtype=torch.float32, device="cuda")
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.7.1")))
+    with pytest.raises(RuntimeError, match=r"SM120 BSA backward requires .*found 4[.]7[.]1"):
+        ops.block_sparse_attention_backward_metadata(ids, seqlen_q=1, seqlen_k=1)
+    with pytest.raises(RuntimeError, match=r"SM120 BSA backward requires .*found 4[.]7[.]1"):
+        ops.block_sparse_attention_backward(q, q, q, q, q, lse, ids, sparse_block_size=64)
+
+
+@pytest.mark.L0
+def test_sm120_backward_validates_grid_before_csr(monkeypatch):
+    ops = import_bsa(families=(12,), reason="SM120 backward grid limits")
+    from cudnn.block_sparse_attention import _interface
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid SM120 launch geometry reached the CSR builder")
+
+    monkeypatch.setattr(_interface, "build_bucketed_k2q_csr_cutedsl", unexpected)
+    ids = torch.zeros((1, 1, 65536, 1), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="65535 query groups"):
+        ops.block_sparse_attention_backward_metadata(ids, seqlen_q=65536 * 64, seqlen_k=1, bucket_size_blocks=1)
+    with pytest.raises(ValueError, match="head count"):
+        ops.block_sparse_attention_backward_metadata(ids.transpose(1, 2), seqlen_q=1, seqlen_k=1)
+    with pytest.raises(ValueError, match="positive int32"):
+        ops.block_sparse_attention_backward_metadata(ids, seqlen_q=65536 * 64, seqlen_k=1, bucket_size_blocks=2**31)
+
+
+@pytest.mark.L0
+def test_sm120_backward_reuses_single_group_csr_across_lengths(monkeypatch):
+    ops = import_bsa(families=(12,), reason="SM120 backward CSR specialization")
+    from cudnn.block_sparse_attention import _interface
+
+    cache = {}
+    monkeypatch.setattr(_interface.build_bucketed_k2q_csr_cutedsl, "compile_cache", cache)
+    # Exercise even and odd KV block counts with enough tasks for one query group.
+    for n in (128, 129):
+        ids = torch.zeros((1, 8, n, 1), dtype=torch.int32, device="cuda")
+        meta = ops.block_sparse_attention_backward_metadata(ids, seqlen_q=n * 64, seqlen_k=n * 64)
+        assert meta.direct_kv and meta.num_q_groups == 1
+        assert (meta._offsets[..., -1] == n).all()
+    assert len(cache) == 1
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("bucket,csr_groups", [(256, 2), (1, 1)], ids=["csr_has_more", "csr_has_fewer"])
 def test_backward_sm90_blk128_host_entry_rejects_csr_group_count(monkeypatch, bucket, csr_groups):
     """The SM90 blk128 host entry lays out and zeroes the FP32 workspace from its own Q-group count before the CSR is

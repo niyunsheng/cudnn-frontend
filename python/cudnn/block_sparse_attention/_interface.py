@@ -1169,10 +1169,10 @@ def _to_sm90_blk128_dynamic_tensor(t, assumed_align):
     return from_dlpack(t.detach(), assumed_align=assumed_align, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=_sm90_blk128_leading_dim(t))
 
 
-def _validate_sm90_blk128_tma(**tensors):
+def _validate_bsa_tma(*, path="SM90 blk128", **tensors):
     for name, t in tensors.items():
         if t.stride(-1) != 1 or t.data_ptr() % 16 or any(s % 8 for n, s in zip(t.shape[:-1], t.stride()[:-1]) if n > 1):
-            raise NotImplementedError(f"SM90 blk128 requires 16-byte aligned rows for {name}; got shape={tuple(t.shape)}, strides={t.stride()}")
+            raise NotImplementedError(f"{path} requires 16-byte aligned rows for {name}; got shape={tuple(t.shape)}, strides={t.stride()}")
 
 
 def _require_sm90_blk128_cutedsl():
@@ -1184,7 +1184,7 @@ def _bsa_attn_fwd_sm90_blk128(q, k, v, indices, count, sizes=None, counts=None, 
     _require_sm90_blk128_cutedsl()
     from .csrc.fwd.sm90_blk128.bsa_fwd_sm90 import BlockSparseAttnForwardSm90Blk128
 
-    _validate_sm90_blk128_tma(q=q, k=k, v=v)
+    _validate_bsa_tma(q=q, k=k, v=v)
     q, k, v = (q, k, v) if layout == "bhsd" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
     b, h, sq, d = q.shape
     dv = v.shape[-1]
@@ -1273,7 +1273,7 @@ def _bsa_attn_bwd_sm90_blk128(do, q, k, v, o, lse, indices, count, sizes=None, c
     _require_sm90_blk128_cutedsl()
     from .csrc.bwd.sm90_blk128.bsa_bwd_sm90 import BlockSparseAttnBackwardSm90Blk128
 
-    _validate_sm90_blk128_tma(q=q, k=k, v=v, o=o, do=do)
+    _validate_bsa_tma(q=q, k=k, v=v, o=o, do=do)
     b, h, sq, d = q.shape
     sk = k.shape[2]
     bucket = 256 if bucket is None else bucket
@@ -1314,7 +1314,7 @@ def _bsa_attn_bwd_sm90_blk128(do, q, k, v, o, lse, indices, count, sizes=None, c
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
     dv = torch.empty_like(v) if dv is None else dv
-    _validate_sm90_blk128_tma(dq=dq, dk=dk, dv=dv)
+    _validate_bsa_tma(dq=dq, dk=dk, dv=dv)
     if sizes is not None and sizes.ndim == 1:
         sizes = sizes[None, :].expand(b, -1)
     args = (do, o, q, k, v, lse, dq, dk, dv, offsets, edges, sizes, workspace)
@@ -1337,6 +1337,412 @@ def _bsa_attn_bwd_sm90_blk128(do, q, k, v, o, lse, indices, count, sizes=None, c
 
 
 _bsa_attn_bwd_sm90_blk128.compile_cache = {}
+
+
+@lru_cache(maxsize=None)
+def _get_device_l2_bytes_for_device(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
+
+
+def _sm120_bwd_leading_dim(t: torch.Tensor):
+    if t.ndim > 0 and t.stride(-1) == 1:
+        return t.ndim - 1
+    return next((i for i, stride in enumerate(t.stride()) if stride == 1), None)
+
+
+def _sm120_bwd_tensor_key(t: Optional[torch.Tensor]):
+    return None if t is None else (t.dtype, t.ndim, _sm120_bwd_leading_dim(t), tuple(s == 0 for s in t.stride()))
+
+
+def _to_sm120_bwd_dynamic_tensor(t: Optional[torch.Tensor], assumed_align: int):
+    if t is None:
+        return None
+    return from_dlpack(t.detach(), assumed_align=assumed_align, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=_sm120_bwd_leading_dim(t))
+
+
+def _require_sm120_bwd_cutedsl():
+    from cudnn.frost.buffers import cutedsl_requirement_error
+
+    error = cutedsl_requirement_error("SM120 BSA backward", require_installed=True)
+    if error is not None:
+        raise RuntimeError(error)
+
+
+def _sm120_bwd_bucket(
+    batch_size: int, num_heads: int, num_q_blocks: int, num_kv_blocks: int, sparse_block_size: int, bucket: Optional[int], dev_idx: int
+) -> Tuple[int, int]:
+    """Resolve the same launch geometry for inline and prepared metadata before allocating the CSR."""
+    from .csrc.bwd.sm120.sm120_bwd_utils import MATCH_WINDOW_KV, MAX_K2Q_SORT_LEN
+
+    if not (1 <= batch_size <= 65535 and 1 <= num_heads <= 65535):
+        raise ValueError("SM120 backward requires batch size and head count in [1, 65535]")
+    items = _ceil_div_int(num_kv_blocks, 2) if sparse_block_size == 64 else num_kv_blocks
+    if bucket is None:
+        base_ctas = batch_size * num_heads * items
+        target = 2 * _get_device_sm_count_for_device(dev_idx)
+        if num_q_blocks <= 32 or base_ctas >= target:
+            # The CSR specializes on bucket size. Reuse one variant across sequence lengths
+            # when no extra split is needed. Matching and scheduling clamp to the actual Q extent.
+            bucket = MAX_K2Q_SORT_LEN
+        else:
+            target_groups = min(_ceil_div_int(num_q_blocks, 32), _ceil_div_int(target, base_ctas))
+            bucket = min(MAX_K2Q_SORT_LEN, _ceil_div_int(num_q_blocks, target_groups))
+    if not isinstance(bucket, int) or not 1 <= bucket <= 0x7FFFFFFF:
+        raise ValueError("bucket_size_blocks must be a positive int32")
+    groups = _ceil_div_int(num_q_blocks, bucket)
+    if groups > 65535:
+        raise ValueError("SM120 backward requires at most 65535 query groups. Increase bucket_size_blocks")
+    units = _ceil_div_int(num_kv_blocks, MATCH_WINDOW_KV) if sparse_block_size == 64 else num_kv_blocks
+    if max(num_q_blocks * sparse_block_size, num_kv_blocks * sparse_block_size, num_heads * items, groups * units) > 0x7FFFFFFF:
+        raise ValueError("SM120 backward requires padded sequence lengths and task indices to fit in int32")
+    return bucket, groups
+
+
+def _sm120_bwd_l2_schedule(
+    num_heads: int,
+    seqlen_q: int,
+    seqlen_k: int,
+    num_kv_blocks: int,
+    sparse_block_size: int,
+    dev_idx: int,
+) -> Tuple[int, int, int, int, bool]:
+    from .csrc.bwd.sm120.sm120_bwd_utils import MAX_SORT_CHUNK
+
+    items_per_head = max(1, (num_kv_blocks + 1) // 2) if sparse_block_size == 64 else max(1, num_kv_blocks)
+    l2_bytes = _get_device_l2_bytes_for_device(dev_idx)
+    total_head_bytes = max(1, seqlen_q * 128 * 8 + seqlen_k * 128 * 4)
+    l2_heads_budget = max(1, min(num_heads, (l2_bytes * 3 // 4) // total_head_bytes))
+    if items_per_head <= MAX_SORT_CHUNK:
+        l2_heads = min(l2_heads_budget, max(1, MAX_SORT_CHUNK // items_per_head))
+        chunks_per_l2_group = 1
+    else:
+        l2_heads = 1
+        chunks_per_l2_group = (items_per_head + MAX_SORT_CHUNK - 1) // MAX_SORT_CHUNK
+    num_l2_groups = (num_heads + l2_heads - 1) // l2_heads
+    num_chunks = max(1, num_l2_groups * chunks_per_l2_group)
+    return items_per_head, l2_heads, chunks_per_l2_group, num_chunks, (num_chunks > 1)
+
+
+def sm120_prepare_backward(
+    q2k_block_index: torch.Tensor,
+    block_sparse_num: int,
+    block_sizes: Optional[torch.Tensor],
+    q2k_block_nums: Optional[torch.Tensor],
+    *,
+    seqlen_q: int,
+    seqlen_k: int,
+    sparse_block_size: int = 64,
+    bucket_size_blocks: Optional[int] = None,
+) -> BsaBackwardMetadata:
+    """Build reusable SM120 backward metadata (bucketed K2Q CSR + window-16 matched pairs + Two-Tier LPT order)."""
+    _require_sm120_bwd_cutedsl()
+    from .csrc.bwd.sm120 import Sm120BwdMetadataBuilder
+
+    device = q2k_block_index.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    b, h = int(q2k_block_index.shape[0]), int(q2k_block_index.shape[1])
+    num_q_blocks = (seqlen_q + sparse_block_size - 1) // sparse_block_size
+    num_kv_blocks = (seqlen_k + sparse_block_size - 1) // sparse_block_size
+
+    if q2k_block_index.shape[2] != num_q_blocks:
+        raise ValueError(
+            f"q2k_block_index must list {num_q_blocks} query blocks for seqlen_q={seqlen_q} and "
+            f"sparse_block_size={sparse_block_size}, got {tuple(q2k_block_index.shape)}"
+        )
+
+    bucket, num_q_groups = _sm120_bwd_bucket(b, h, num_q_blocks, num_kv_blocks, sparse_block_size, bucket_size_blocks, dev_idx)
+    direct_kv = num_q_groups == 1
+    offsets, edges, _, _ = build_bucketed_k2q_csr_cutedsl(
+        q2k_block_index,
+        block_sparse_num,
+        num_kv_blocks,
+        bucket_size_blocks=bucket,
+        q2k_block_nums=q2k_block_nums,
+        parallel_offsets=True,
+    )
+
+    items_per_head, l2_heads, chunks_per_l2_group, num_chunks, multi_chunk = _sm120_bwd_l2_schedule(
+        h, seqlen_q, seqlen_k, num_kv_blocks, sparse_block_size, dev_idx
+    )
+    total_items = max(1, h * items_per_head)
+    pair_table = (
+        torch.empty((b, num_q_groups, total_items, 4), dtype=torch.int32, device=device)
+        if sparse_block_size == 64
+        else torch.empty((1, 1, 1, 4), dtype=torch.int32, device=device)
+    )
+    sorted_out = torch.empty((b, num_q_groups, total_items), dtype=torch.int32, device=device)
+    sort_tmp = torch.empty_like(sorted_out) if multi_chunk else sorted_out
+    chunk_counts = torch.empty((b, num_q_groups, num_chunks, 4), dtype=torch.int32, device=device)
+
+    block_sizes_rank = 0 if block_sizes is None else block_sizes.ndim
+    sizes_arg = block_sizes if block_sizes is not None else offsets
+    prep_args = (offsets, edges, sizes_arg, pair_table, sorted_out, sort_tmp, chunk_counts)
+
+    key = (
+        dev_idx,
+        sparse_block_size,
+        block_sizes_rank,
+        multi_chunk,
+        *map(_sm120_bwd_tensor_key, prep_args),
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    if key not in sm120_prepare_backward.compile_cache:
+        builder = Sm120BwdMetadataBuilder(sparse_block_size=sparse_block_size, block_sizes_rank=block_sizes_rank)
+        cargs = tuple(_to_sm120_bwd_dynamic_tensor(t, 4) for t in prep_args)
+        sm120_prepare_backward.compile_cache[key] = cute.compile(
+            builder,
+            *cargs,
+            cutlass.Int32(seqlen_k),
+            cutlass.Int32(num_q_blocks),
+            cutlass.Int32(bucket),
+            cutlass.Int32(l2_heads),
+            cutlass.Int32(chunks_per_l2_group),
+            multi_chunk,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+    sm120_prepare_backward.compile_cache[key](
+        *prep_args,
+        seqlen_k,
+        num_q_blocks,
+        bucket,
+        l2_heads,
+        chunks_per_l2_group,
+        stream,
+    )
+
+    major, minor = torch.cuda.get_device_capability(dev_idx)
+    return BsaBackwardMetadata(
+        device=device,
+        batch_size=b,
+        num_heads=h,
+        seqlen_q=seqlen_q,
+        seqlen_k=seqlen_k,
+        bucket_size_blocks=bucket,
+        num_q_groups=num_q_groups,
+        use_paired_kv=(sparse_block_size == 64),
+        direct_kv=direct_kv,
+        has_kv_tail=(seqlen_k % sparse_block_size != 0),
+        _offsets=offsets,
+        _indices=edges,
+        _block_sizes=block_sizes,
+        _q2k_block_index=q2k_block_index,
+        _pair_nums=q2k_block_nums,
+        _pair_tensors=(pair_table, sorted_out),
+        _pair_sync=None,
+        _source=metadata_source(q2k_block_index, block_sparse_num, block_sizes, q2k_block_nums),
+        _keep_alive=(q2k_block_index, block_sizes, q2k_block_nums),
+        _pairing_ready=True,
+        sparse_block_size=sparse_block_size,
+        arch=major * 10 + minor,
+    )
+
+
+sm120_prepare_backward.compile_cache = {}
+
+
+def _bsa_attn_bwd_sm120(
+    do: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    lse: torch.Tensor,
+    indices: torch.Tensor,
+    count: int,
+    sizes: Optional[torch.Tensor] = None,
+    counts: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    dq: Optional[torch.Tensor] = None,
+    dk: Optional[torch.Tensor] = None,
+    dv: Optional[torch.Tensor] = None,
+    bucket: Optional[int] = None,
+    sparse_block_size: int = 64,
+    metadata: Optional[BsaBackwardMetadata] = None,
+):
+    _require_sm120_bwd_cutedsl()
+    from .csrc.bwd.sm120 import BlockSparseAttnBackwardSm120Blk64, BlockSparseAttnBackwardSm120Blk128
+
+    _validate_bsa_tma(path="SM120 backward", q=q, k=k, v=v, o=o, do=do)
+    b, h, sq, d = q.shape
+    sk = k.shape[2]
+    num_q_blocks = (sq + sparse_block_size - 1) // sparse_block_size
+    num_kv_blocks = (sk + sparse_block_size - 1) // sparse_block_size
+
+    if indices.shape[2] != num_q_blocks:
+        raise ValueError(
+            f"q2k_block_index must list {num_q_blocks} query blocks for seqlen_q={sq} and " f"sparse_block_size={sparse_block_size}, got {tuple(indices.shape)}"
+        )
+
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    if metadata is not None:
+        if bucket is not None and (not isinstance(bucket, int) or not 1 <= bucket <= 0x7FFFFFFF):
+            raise ValueError("bucket_size_blocks must be a positive int32")
+        _check_sm90_bwd_metadata(
+            metadata,
+            indices,
+            count,
+            sizes,
+            counts,
+            batch_size=b,
+            num_heads=h,
+            seqlen_q=sq,
+            seqlen_k=sk,
+            bucket_size_blocks=bucket,
+            device=q.device,
+            sparse_block_size=sparse_block_size,
+            arch_family=12,
+        )
+        bucket = metadata.bucket_size_blocks
+        num_q_groups = metadata.num_q_groups
+        direct_kv = metadata.direct_kv
+        offsets = metadata._offsets
+        edges = metadata._indices
+        pair_table, sorted_out = metadata._pair_tensors
+        sort_tmp = sorted_out
+        chunk_counts = pair_table
+        record_streams((offsets, edges, metadata._block_sizes, pair_table, sorted_out), None, q.device)
+        run_metadata = False
+        multi_chunk_compile = False
+        l2_heads = chunks_per_l2_group = 1  # Unused when the schedule is already built.
+    else:
+        bucket, num_q_groups = _sm120_bwd_bucket(b, h, num_q_blocks, num_kv_blocks, sparse_block_size, bucket, dev_idx)
+        items_per_head, l2_heads, chunks_per_l2_group, num_chunks, multi_chunk = _sm120_bwd_l2_schedule(h, sq, sk, num_kv_blocks, sparse_block_size, dev_idx)
+        direct_kv = num_q_groups == 1
+        offsets, edges, _, _ = build_bucketed_k2q_csr_cutedsl(
+            indices,
+            count,
+            num_kv_blocks,
+            bucket_size_blocks=bucket,
+            q2k_block_nums=counts,
+            parallel_offsets=True,
+        )
+        if offsets.shape[2] != num_q_groups:
+            raise RuntimeError(f"the bucketed K2Q CSR has {offsets.shape[2]} Q groups, but the backward workspace was prepared for {num_q_groups}")
+        total_items = max(1, h * items_per_head)
+        pair_table = torch.empty((b, num_q_groups, total_items, 4), dtype=torch.int32, device=q.device) if sparse_block_size == 64 else None
+        sorted_out = torch.empty((b, num_q_groups, total_items), dtype=torch.int32, device=q.device)
+        sort_tmp = torch.empty_like(sorted_out) if multi_chunk else sorted_out
+        chunk_counts = torch.empty((b, num_q_groups, num_chunks, 4), dtype=torch.int32, device=q.device)
+        run_metadata = True
+        multi_chunk_compile = multi_chunk
+
+    workspace = _empty_bwd_workspace_with_zeroed_accum(
+        batch_size=b,
+        num_heads=h,
+        seqlen_q=sq,
+        seqlen_k=sk,
+        head_dim=d,
+        round_q_to=sparse_block_size,
+        round_k_to=sparse_block_size,
+        round_d_to=64,
+        zero_dq_accum=False,
+        device=q.device,
+        zero_kv_accum=not direct_kv,
+        include_dkv_accum=not direct_kv,
+    )
+
+    dq = torch.empty_like(q) if dq is None else dq
+    dk = torch.empty_like(k) if dk is None else dk
+    dv = torch.empty_like(v) if dv is None else dv
+    _validate_bsa_tma(path="SM120 backward", dq=dq, dk=dk, dv=dv)
+
+    block_sizes_rank = 0 if sizes is None else sizes.ndim
+    sizes_arg = sizes if sizes is not None else offsets
+
+    if sparse_block_size == 64:
+        args = (
+            do,
+            o,
+            q,
+            k,
+            v,
+            lse,
+            dq,
+            dk,
+            dv,
+            offsets,
+            edges,
+            sizes_arg,
+            pair_table,
+            sorted_out,
+            sort_tmp,
+            chunk_counts,
+            workspace,
+        )
+        align4_indices = {5, 9, 10, 11, 12, 13, 14, 15}
+    else:
+        args = (
+            do,
+            o,
+            q,
+            k,
+            v,
+            lse,
+            dq,
+            dk,
+            dv,
+            offsets,
+            edges,
+            sizes_arg,
+            sorted_out,
+            sort_tmp,
+            chunk_counts,
+            workspace,
+        )
+        align4_indices = {5, 9, 10, 11, 12, 13, 14}
+
+    key = (
+        dev_idx,
+        sparse_block_size,
+        d,
+        direct_kv,
+        block_sizes_rank,
+        run_metadata,
+        multi_chunk_compile,
+        *map(_sm120_bwd_tensor_key, args),
+    )
+    shape = (sq, sk, d, (h, b))
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+
+    if key not in _bsa_attn_bwd_sm120.compile_cache:
+        cutlass_dtype = cutlass.BFloat16 if q.dtype == torch.bfloat16 else cutlass.Float16
+        kernel_cls = BlockSparseAttnBackwardSm120Blk64 if sparse_block_size == 64 else BlockSparseAttnBackwardSm120Blk128
+        kernel = kernel_cls(
+            cutlass_dtype,
+            d,
+            direct_kv=direct_kv,
+            block_sizes_rank=block_sizes_rank,
+        )
+        cargs = tuple(_to_sm120_bwd_dynamic_tensor(t, 4 if i in align4_indices else 16) for i, t in enumerate(args))
+        _bsa_attn_bwd_sm120.compile_cache[key] = cute.compile(
+            kernel,
+            shape,
+            *cargs,
+            cutlass.Float32(1.0),
+            cutlass.Int32(bucket),
+            cutlass.Int32(l2_heads),
+            cutlass.Int32(chunks_per_l2_group),
+            run_metadata,
+            multi_chunk_compile,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+    scale_val = d**-0.5 if scale is None else scale
+    with torch.cuda.nvtx.range(f"cudnn_bsa_sm120_blk{sparse_block_size}_bwd"):
+        _bsa_attn_bwd_sm120.compile_cache[key](
+            shape,
+            *args,
+            scale_val,
+            bucket,
+            l2_heads,
+            chunks_per_l2_group,
+            stream,
+        )
+    return dq, dk, dv
+
+
+_bsa_attn_bwd_sm120.compile_cache = {}
 
 
 def _require_sm90_fp8_blk128_cutedsl() -> None:
@@ -2987,13 +3393,12 @@ def bsa_attn_bwd(
             q/k/v. When None, fresh zero-initialized tensors are allocated.
         bucket_size_blocks: Optional number of Q blocks per bucketed k2q CSR
             group. ``None`` selects the architecture default.
-        sparse_block_size: Explicit sparse block size. SM90 requires 64;
-            SM100/SM110 accepts 64 or 128. When omitted, legacy direct callers
+        sparse_block_size: Explicit sparse block size, 64 or 128. When omitted, legacy direct callers
             retain shape-based inference on SM100/SM110.
         layout: "bhsd" (default) or "bshd". Output gradients follow the same
             layout as the inputs.
         metadata: Optional prebuilt backward metadata from
-            ``block_sparse_attention_backward_metadata`` (SM90 blk64 only). It
+            ``block_sparse_attention_backward_metadata`` (SM90 blk64 and SM120 blk64/blk128). It
             must have been built from these metadata tensors; the backward
             then skips the CSR and pairing kernels.
 
@@ -3001,10 +3406,10 @@ def bsa_attn_bwd(
         (dq, dk, dv): Gradients w.r.t. q, k, v in the same layout as the inputs.
 
     Notes:
-        * BF16 MHA only (num_heads == num_heads_kv). SM90 and SM100/SM110
-          blk64 require head_dim 128; SM100/SM110 blk128 accepts 64 or 128.
+        * BF16 MHA only (num_heads == num_heads_kv). All blk64 paths require head_dim 128.
+          SM100/SM110 and SM120 blk128 accept 64 or 128.
           No GQA/MQA, causal/local masking, or varlen is supported.
-        * SM90 uses blk64. SM100/SM110 supports blk64 and blk128; blk128 routes
+        * SM100/SM110 supports blk64 and blk128; blk128 routes
           to FA4's SM100 128x128 backward kernel with BSA block-sparse metadata.
     """
     assert layout in ("bhsd", "bshd"), f"layout must be 'bhsd' or 'bshd', got {layout!r}"
@@ -3038,13 +3443,26 @@ def bsa_attn_bwd(
         dv_bwd = dv.transpose(1, 2) if dv is not None else None
 
     arch = _get_device_arch()
-    assert arch // 10 in [9, 10, 11], "BSA bwd only supports SM90/SM100/SM110"
+    assert arch // 10 in [9, 10, 11, 12], "BSA bwd only supports SM90-SM120"
     if arch // 10 == 9:
         bwd_head_dim = SM90_BWD_HEAD_DIM
         if sparse_block_size is None:
             sparse_block_size = SM90_BWD_SPARSE_BLOCK_SIZE
         assert sparse_block_size in (64, 128), "SM90 bwd only supports sparse_block_size=64 or 128"
         assert head_dim == bwd_head_dim, f"sm90 bwd only supports head_dim={bwd_head_dim}, got {head_dim}"
+    elif arch // 10 == 12:
+        if sparse_block_size is None:
+            if q2k_block_index.shape[2] == (seqlen_q + 63) // 64:
+                sparse_block_size = 64
+            elif q2k_block_index.shape[2] == (seqlen_q + 127) // 128:
+                sparse_block_size = 128
+            else:
+                sparse_block_size = 64
+        assert sparse_block_size in (64, 128), "SM120 bwd only supports sparse_block_size=64 or 128"
+        if sparse_block_size == 64:
+            assert head_dim == 128, f"SM120 blk64 bwd only supports head_dim=128, got {head_dim}"
+        else:
+            assert head_dim in (64, 128), f"SM120 blk128 bwd only supports head_dim in {{64, 128}}, got {head_dim}"
     else:
         bwd_head_dim = SM100_BWD_HEAD_DIM
         if sparse_block_size is None:
@@ -3107,8 +3525,32 @@ def bsa_attn_bwd(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
 
-    if metadata is not None and not (arch // 10 == 9 and sparse_block_size == SM90_BWD_SPARSE_BLOCK_SIZE):
-        raise NotImplementedError("prepared backward metadata serves the SM90 blk64 backward only")
+    if metadata is not None and not (
+        (arch // 10 == 9 and sparse_block_size == SM90_BWD_SPARSE_BLOCK_SIZE) or (arch // 10 == 12 and sparse_block_size in (64, 128))
+    ):
+        raise NotImplementedError("prepared backward metadata serves the SM90 blk64 and SM120 backward only")
+
+    if arch // 10 == 12:
+        result = _bsa_attn_bwd_sm120(
+            dout_bwd,
+            q_bwd,
+            k_bwd,
+            v_bwd,
+            out_bwd,
+            lse,
+            q2k_block_index,
+            block_sparse_num,
+            block_sizes,
+            q2k_block_nums,
+            softmax_scale,
+            dq_bwd,
+            dk_bwd,
+            dv_bwd,
+            bucket_size_blocks,
+            sparse_block_size=sparse_block_size,
+            metadata=metadata,
+        )
+        return tuple(t.transpose(1, 2) for t in result) if layout == "bshd" else result
 
     if arch // 10 == 9 and sparse_block_size == 128:
         result = _bsa_attn_bwd_sm90_blk128(
@@ -3402,12 +3844,18 @@ def _check_sm90_bwd_metadata(
     seqlen_k: int,
     bucket_size_blocks: Optional[int],
     device: torch.device,
+    sparse_block_size: int = 64,
+    arch_family: int = 9,
 ) -> None:
     """Reject a prepared backward object that does not describe this call's metadata tensors, shape, bucket or device."""
     if not isinstance(meta, BsaBackwardMetadata):
         raise TypeError(f"metadata must be a BsaBackwardMetadata from block_sparse_attention_backward_metadata, got {type(meta).__name__}")
     if meta.device != device:
         raise ValueError(f"the backward metadata was prepared on {meta.device}, q is on {device}")
+    if meta.arch // 10 != arch_family:
+        raise ValueError(f"the backward metadata was prepared for SM{meta.arch}, the call runs on SM{arch_family}x")
+    if meta.sparse_block_size != sparse_block_size:
+        raise ValueError(f"the backward metadata was prepared with sparse_block_size={meta.sparse_block_size}, the call asks for {sparse_block_size}")
     if (meta.batch_size, meta.num_heads, meta.seqlen_q, meta.seqlen_k) != (batch_size, num_heads, seqlen_q, seqlen_k):
         raise ValueError(
             f"the backward metadata describes {meta.batch_size} x {meta.num_heads} heads x {meta.seqlen_q} query / {meta.seqlen_k} key tokens, "

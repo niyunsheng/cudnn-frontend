@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prebuilt metadata of the SM90 blk64 backward (``block_sparse_attention_backward_metadata``).
+"""Prebuilt backward metadata for SM90 blk64 and SM120 blk64/blk128.
 
-The backward's metadata kernels (the bucketed K-to-Q CSR build and, on the paired-KV path, the pair bitsets, matching,
-refinement and partitioned CSR) depend on the sparse pattern and the sequence lengths only, never on Q/K/V/dO. A
-:class:`BsaBackwardMetadata` holds their outputs so a caller that runs several backward passes over one mask (every
-layer of a training step, or the backward of the forward that just ran) launches them once, outside the backward's
-critical path, and the backward itself runs the preprocess, the main kernel and the postprocess only.
+:func:`block_sparse_attention_backward_metadata` builds the bucketed K-to-Q CSR and any pairing or scheduling
+data once per sparse pattern. Backward calls over that pattern can reuse the result across different Q/K/V/dO values.
 """
 
 from __future__ import annotations
@@ -55,12 +52,11 @@ def source_mismatch(built: tuple, current: tuple) -> Optional[str]:
 
 @dataclass(eq=False)
 class BsaBackwardMetadata:
-    """Backward metadata of one sparse pattern for ``block_sparse_attention_backward(..., metadata=...)`` (SM90 blk64).
+    """One sparse pattern for ``block_sparse_attention_backward(..., metadata=...)`` on SM90 blk64 or SM120 blk64/blk128.
 
-    Built by :func:`block_sparse_attention_backward_metadata` from ``q2k_block_index`` / ``q2k_block_nums`` /
-    ``block_sizes`` and the sequence lengths only, so it serves any number of backward calls over the same metadata
-    tensors. The object keeps those tensors alive and remembers their storage, shape, strides and in-place version
-    counters; a backward call with other metadata, or after an in-place change of the same tensors, is rejected.
+    :func:`block_sparse_attention_backward_metadata` fixes the device, geometry, block and bucket sizes, and
+    sparse pattern. It keeps the metadata tensors alive and records their storage, shape, strides and in-place
+    version counters. Rebuild after changing the pattern.
     """
 
     device: torch.device
@@ -70,19 +66,19 @@ class BsaBackwardMetadata:
     seqlen_k: int
     bucket_size_blocks: int
     num_q_groups: int
-    use_paired_kv: bool  # the paired-KV kernel (True) or the regular blk64 kernel (False) runs over this metadata
-    direct_kv: bool  # regular path with one Q group and no KV tail: dK/dV are stored directly, without the FP32 workspace
+    use_paired_kv: bool  # Whether a task can own a pair of KV blocks.
+    direct_kv: bool  # Store dK/dV directly without FP32 accumulators. SM120 needs only a single Q group.
     has_kv_tail: bool
-    _offsets: Tensor  # bucketed K2Q CSR offsets (batch, heads, num_q_groups, num_kv_blocks + 1); the partition kernel's order when paired
+    _offsets: Tensor  # Bucketed K2Q CSR offsets (batch, heads, num_q_groups, num_kv_blocks + 1).
     _indices: Tensor  # bucketed K2Q CSR Q-block ids (batch, heads, max_edges)
-    _block_sizes: Optional[Tensor]  # (batch, num_kv_blocks) int32 view the SM90 kernels take, or None for full blocks
-    _q2k_block_index: Tensor  # the scatter kernel's input (contiguous when paired)
-    _pair_nums: Optional[Tensor]  # per-row counts the pairing reads (the caller's, or a full count for fixed-count lists)
-    _pair_tensors: Optional[Tuple[Tensor, ...]]  # (bits, duplicates, flags, residuals, tasks) when paired
-    _pair_sync: Optional[Tensor]  # (batch, heads, 2, num_kv_blocks) int32 zeros when paired: the per-call dK/dV arrival bookkeeping template
+    _block_sizes: Optional[Tensor]  # SM90 uses a per-batch view. SM120 keeps the original rank 1, 2 or 3 tensor.
+    _q2k_block_index: Tensor  # Source Q-to-KV indices.
+    _pair_nums: Optional[Tensor]  # Per-row counts, synthesized for eligible fixed-count lists on SM90.
+    _pair_tensors: Optional[Tuple[Tensor, ...]]  # SM90 pairing buffers or SM120 (pair table or placeholder, sorted task IDs).
+    _pair_sync: Optional[Tensor]  # Per-call dK/dV arrival bookkeeping template for paired SM90 only.
     _source: tuple  # metadata_source(...) of the arguments this was built from
     _keep_alive: tuple  # the caller's metadata tensors, so their storage cannot be recycled behind _source
-    _pairing_ready: bool = False  # the pairing kernels have run (always True for an object the public API returns)
+    _pairing_ready: bool = False  # All required metadata kernels have been issued for objects returned by the public API.
     sparse_block_size: int = 64
     arch: int = 90
 

@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclu
 
 
 def _csr_module():
-    require_arch(families=(9, 10, 11), reason="requires an architecture supported by BSA backward")
+    require_arch(families=(9, 10, 11, 12), reason="requires an architecture supported by BSA backward")
     return importlib.import_module("cudnn.block_sparse_attention.csrc.bwd.bucketed_k2q_csr")
 
 
