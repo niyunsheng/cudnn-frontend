@@ -385,10 +385,18 @@ default's task count when it is smaller. Otherwise, the previous bucket
 default is used. This shape-based guard does not inspect device-side mask
 contents; explicit `bucket_size_blocks` overrides remain authoritative.
 
-For blk64, with contiguous per-row count metadata, at least two KV blocks and at least
-1024 (batch, head, KV block) tasks, backward pairs KV neighborhoods to reuse
-common Q/dO loads and dQ accumulation; smaller problems do not recover the
-per-call pairing cost and use regular tasks.
+On SM120, blk64 pairs KV blocks within windows of 16. Each pair shares Q and
+`dout` loads for common query blocks and processes the remaining blocks
+independently. Blk128 assigns one KV block per task. Both paths store dK/dV
+directly for one query group and use FP32 accumulators across multiple groups.
+Both accumulate dQ in 32-row by 8-column panels so that adjacent MMA lanes
+update neighboring FP32 values. The final conversion writes dQ in the
+requested tensor layout. The panel layout uses the same workspace size.
+
+On SM90 and SM100/SM103, blk64 backward with contiguous per-row counts,
+at least two KV blocks and at least 1024 (batch, head, KV block) tasks
+pairs KV neighborhoods to reuse common Q/dO loads and dQ accumulation.
+Smaller problems use regular tasks to avoid the per-call pairing cost.
 SM90 pairs KV neighborhoods the same way and runs each matched pair in one
 blk128-shaped kernel: a CTA walks the pair's Q blocks once, ordered
 first-only / common / second-only, and each of its two compute warpgroups
@@ -403,8 +411,7 @@ on SM90 and SM100, regular tasks store dK/dV directly in the output dtype, witho
 workspace and its conversion pass, when all query blocks fall in one query bucket and
 `seqlen_k` is a multiple of 64.
 The initial eight-KV matching is refined within 32-KV windows, with refinement
-skipped above 1024 bitset words. Metadata construction is included in the
-wrapper's work and is rebuilt for each call.
+skipped above 1024 bitset words. By default the wrapper rebuilds metadata on each call.
 Backward interleaves its tasks across attention heads only for queries shorter
 than 98,304 tokens, where it was measured to help; longer queries keep the
 head-major task order.
@@ -416,19 +423,17 @@ comparison; it records the imported source, input hashes and individual CUDA
 Event samples. Numerical tests, sanitizer checks and measurements on each
 target GPU are required before drawing performance conclusions.
 
-### Prepared backward metadata (SM90 blk64)
+### Prepared backward metadata
 
-On SM90 with `sparse_block_size=64` the backward's metadata kernels (the
-bucketed K-to-Q CSR build and, on the paired-KV path, the pair bitsets,
-matching, refinement and partitioned CSR; about 0.33 ms and ten launches on
-a 255K-token production mask) depend on the sparse metadata and the sequence
-lengths only, never on `q`, `k`, `v` or `dout`. `block_sparse_attention_backward_metadata`
-runs them once and returns a `BsaBackwardMetadata`; a backward that takes it
-through `metadata=` launches only the preprocess, the main kernel and the
-dK/dV/dQ conversions (plus, on the paired-KV path, a copy of the object's small
-per-call dK/dV arrival bookkeeping), so a mask that serves several backward passes (every
-layer of a training step, or the backward of the forward that has just been
-launched) pays for its metadata once, off the backward's critical path.
+`block_sparse_attention_backward_metadata` supports SM90 blk64 and SM120
+blk64/blk128. It builds the K-to-Q CSR and any pairing or task ordering once
+per sparse pattern. Pass the resulting `BsaBackwardMetadata` as `metadata=` to
+skip these kernels in backward. For SM120 blk128, pass `sparse_block_size=128`
+to both calls.
+
+On the SM90 paired-KV path, preparation also builds the pair bitsets and
+refines the matches. Backward copies a small dK/dV arrival bookkeeping
+template for each call.
 
 ```python
 from cudnn.ops import block_sparse_attention_backward, block_sparse_attention_backward_metadata
@@ -441,28 +446,25 @@ for layer in layers:  # every backward over this mask skips the metadata kernels
     dq, dk, dv = block_sparse_attention_backward(do, q, k, v, o, lse, q2k_block_index, block_sparse_num, block_sizes, q2k_block_nums, sparse_block_size=64, metadata=prepared)
 ```
 
-The positional arguments of `block_sparse_attention_backward_metadata` have the
-backward's meaning; `bucket_size_blocks` is fixed when the object is built
-(`None` selects the SM90 default) and a backward may pass the same value or
-`None`. The object keeps the metadata tensors alive and remembers their
-storage address, shape, strides, dtype, device and in-place version counter:
-a backward that passes it with other metadata tensors, with the same tensors
-after an in-place change, with another batch, head count or sequence length,
-or with another `bucket_size_blocks` raises `ValueError` instead of walking a
-stale pattern. Rebuild the object after changing the metadata. The prepare
+Preparation fixes the device, batch size, head count, sequence lengths,
+sparse block size and `bucket_size_blocks` (`None` selects the backend default).
+Backward may pass the same bucket size or omit it. The object keeps the
+sparse tensors alive and checks their storage address, shape, strides,
+dtype, device and in-place version counter on each backward call. A mismatch
+raises `ValueError`. Rebuild the object after changing the metadata. The prepare
 call issues kernels on the current stream of the metadata's device and does
 not synchronize the host, so it can run on a side stream (for example right
 after the forward launch) with the usual event ordering before the backward;
 the backward records the object's tensors on its own stream when it consumes
 them, so the object may be released as soon as the backward call returns,
 even when it was built on another stream. Both the default backward and the
-prepared one can be captured into a CUDA graph. `metadata=` is exclusive with
-`kpage=` (a `KPageLayout` already holds its metadata) and is not accepted by
-the SM100/SM110 backward or by `sparse_block_size=128`.
+prepared one can be captured into a CUDA graph. When capturing only backward
+with a prepared object, keep its sparse pattern fixed across replays.
+`metadata=` is exclusive with KPage, whose layout already holds its metadata.
 
-Backward defaults to blk64 on SM90 and blk128 on SM100/SM103. Pass the same
-explicit `sparse_block_size` used by forward when selecting the Blackwell blk64
-path. SM100/SM103 blk128 backward accepts one-dimensional `block_sizes`
+Backward defaults to blk64 on SM90 and SM120, and blk128 on SM100/SM103.
+Use the same `sparse_block_size` as forward. SM100/SM103 blk128 backward
+accepts one-dimensional `block_sizes`
 (`int32`, shape `(N_kv,)`) and masks each KV block's padded suffix consistently
 with forward. Valid tokens occupy the prefix of each physical block; callers
 zero `dout` for padded queries and discard their outputs. SM110 blk128 backward
@@ -682,13 +684,24 @@ blk128 supports empty rows and explicit split-KV; its default remains unsplit.
 | SM100/SM103 | 128 | BF16 | 64 or 128 | MHA |
 | SM100/SM103 | 128, `kpage=True` | BF16 | 128 | MHA, GQA, MQA; `block_sizes` supported |
 | SM90 | 128, `kpage=True` | BF16 | 128 | MHA; `block_sizes` supported |
+| SM120 | 64 | BF16 | 128 | MHA |
+| SM120 | 128 (explicit) | BF16 | 64 or 128 | MHA |
 
-On SM90 with `sparse_block_size=64` the backward also accepts a prepared `BsaBackwardMetadata`
-through `metadata=` (see [Prepared backward metadata](#prepared-backward-metadata-sm90-blk64));
-every other path rejects the argument.
+Backward requires equal QK and V dimensions. SM90 blk64 and SM120 blk64/blk128
+accept [prepared backward metadata](#prepared-backward-metadata).
 
-Backward is not implemented for SM120. It requires equal QK/V dimensions and,
-except on the SM100/SM103 KPage path, does not currently support GQA/MQA.
+SM120 backward supports BHSD and BSHD with `kpage=False`. Q/K/V, O, `dout`
+and gradient buffers require a contiguous last axis, 16-byte aligned base
+pointers and row strides divisible by 16 bytes.
+`block_sizes` may have shape `(N_kv,)`, `(B, N_kv)` or `(B, H, N_kv)`.
+The SM120 forward requires head dimension 128. For blk128 backward with
+head dimension 64, supply matching O and FP32 LSE from another forward.
+FP32 atomic accumulation means bitwise repeatability is not guaranteed.
+
+SM120 backward and metadata preparation require CuTe DSL >= 4.8.0. Batch
+size, head count and query group count are each limited to 65,535. An
+explicit `bucket_size_blocks` must be a positive int32. Padded sequence
+lengths and task indices must fit in signed 32-bit integers.
 
 SM90 native blk128 requires CuTe DSL >= 4.6.2. Q/K/V, O/dO and gradient
 buffers must have a contiguous head dimension, 16-byte aligned base pointers,

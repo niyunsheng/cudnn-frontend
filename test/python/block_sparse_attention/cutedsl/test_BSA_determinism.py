@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bitwise replay and batch invariance of the blk64 block-sparse attention API (``sparse_block_size=64``).
+"""Bitwise replay and batch invariance of the block-sparse attention API.
 
 The suite drives the public ``block_sparse_attention_forward`` / ``block_sparse_attention_backward`` /
-``block_sparse_attention_backward_metadata`` entry points on SM90 (the blk64 kernels this PR changes) and, through the
-same API, the SM100/SM103 blk64 path. The SM120 cluster cases cover BF16 forward with four splits.
-SM120 has no BSA backward. Every case is L0.
+``block_sparse_attention_backward_metadata`` entry points on SM90 and SM100/SM103 for blk64. SM120 covers BF16
+forward with four splits and unsplit BF16 forward with prepared backward for blk64 and blk128. On the latter
+paths a single Q group fixes the dK/dV accumulation order, while dQ uses FP32 atomic additions. Every case is L0.
 
 Forward (BF16 and FP16): four configurations, each run in both datatypes for replay and for batch invariance:
 fixed-count lists; variable counts with empty rows (``allow_empty_block_nums=True``) and partial KV blocks through
@@ -20,7 +20,7 @@ records the hashes. The SM100/SM103 blk64 forward serves BF16 only: its FP16 cas
 each after the public API has rejected a tiny FP16 call (``skip_by_contract``), so a widened contract fails instead
 of skipping.
 
-Backward (BF16, head dimension 128, MHA by contract) on its routes: the regular kernel with direct dK/dV stores
+SM90 and SM100/SM103 backward (BF16, head dimension 128, MHA by contract) on its routes: the regular kernel with direct dK/dV stores
 (one Q group, whole KV blocks), the regular kernel with the FP32 dK/dV workspace (several Q groups), the paired-KV
 kernel (forced through ``_BLK64_PAIRED_KV_MIN_KV_TASKS`` as the sibling tests do, several Q groups), and on SM90
 the prepared-metadata route (``block_sparse_attention_backward_metadata`` + ``metadata=``) over the regular and the
@@ -113,6 +113,7 @@ class Problem:
     seqlen_q: int
     seqlen_k: int
     dtype: torch.dtype
+    block_size: int
 
 
 @pytest.fixture
@@ -132,12 +133,12 @@ def api():
         matmul.allow_tf32 = previous
 
 
-def make_problem(*, dtype, batch, heads, q_blocks, kv_blocks, width, counts, sizes, kv_tail=0, seed):
+def make_problem(*, dtype, batch, heads, q_blocks, kv_blocks, width, counts, sizes, kv_tail=0, seed, block_size=BLOCK):
     """Build the batch once; ``counts`` is ``fixed`` or ``variable`` (empty rows, poisoned inactive slots) and ``sizes``
     is None, ``partial`` (random block sizes), ``tail`` (full blocks, the final one shortened to the KV tail) or a
     tensor to share with another problem."""
     rng = torch.Generator().manual_seed(seed)
-    seqlen_q, seqlen_k = q_blocks * BLOCK, kv_blocks * BLOCK - kv_tail
+    seqlen_q, seqlen_k = q_blocks * block_size, kv_blocks * block_size - kv_tail
     samples = []
     for _ in range(batch):
         sample = {
@@ -159,19 +160,19 @@ def make_problem(*, dtype, batch, heads, q_blocks, kv_blocks, width, counts, siz
     if isinstance(sizes, torch.Tensor):
         block_sizes = sizes
     elif sizes == "partial":
-        block_sizes = torch.randint(1, BLOCK + 1, (kv_blocks,), generator=rng).int()
-        block_sizes[::3] = BLOCK
-        block_sizes[-1].clamp_(max=seqlen_k - (kv_blocks - 1) * BLOCK)
+        block_sizes = torch.randint(1, block_size + 1, (kv_blocks,), generator=rng).int()
+        block_sizes[::3] = block_size
+        block_sizes[-1].clamp_(max=seqlen_k - (kv_blocks - 1) * block_size)
         block_sizes = block_sizes.cuda()
     elif sizes == "tail":
         # The contract asks for block_sizes whenever the final block is partially valid (bsa.md, "Sparse metadata").
-        block_sizes = torch.full((kv_blocks,), BLOCK, dtype=torch.int32)
-        block_sizes[-1] = seqlen_k - (kv_blocks - 1) * BLOCK
+        block_sizes = torch.full((kv_blocks,), block_size, dtype=torch.int32)
+        block_sizes[-1] = seqlen_k - (kv_blocks - 1) * block_size
         block_sizes = block_sizes.cuda()
     else:
         assert sizes is None
         block_sizes = None
-    return Problem(tuple(samples), block_sizes, width, seqlen_q, seqlen_k, dtype)
+    return Problem(tuple(samples), block_sizes, width, seqlen_q, seqlen_k, dtype, block_size)
 
 
 def forward_problem(case, seed=20261109):
@@ -204,6 +205,7 @@ def pack(problem, samples):
     inputs["counts"] = None if samples[0]["counts"] is None else torch.cat([sample["counts"] for sample in samples])
     inputs["sizes"] = problem.sizes
     inputs["width"] = problem.width
+    inputs["block_size"] = problem.block_size
     return inputs
 
 
@@ -224,20 +226,22 @@ def empty_rows(inputs):
     counts, seqlen_q = inputs["counts"], inputs["q"].shape[2]
     if counts is None:
         return torch.zeros(inputs["q"].shape[:3], dtype=torch.bool, device=inputs["q"].device)
-    return (counts == 0).repeat_interleave(BLOCK, dim=2)[..., :seqlen_q]
+    return (counts == 0).repeat_interleave(inputs["block_size"], dim=2)[..., :seqlen_q]
 
 
 def reference_sizes(inputs):
     if inputs["sizes"] is not None:
         return inputs["sizes"]
-    seqlen_k = inputs["k"].shape[2]
-    sizes = torch.full(((seqlen_k + BLOCK - 1) // BLOCK,), BLOCK, dtype=torch.int32, device="cuda")
-    sizes[-1] = seqlen_k - (sizes.numel() - 1) * BLOCK
+    seqlen_k, block = inputs["k"].shape[2], inputs["block_size"]
+    sizes = torch.full(((seqlen_k + block - 1) // block,), block, dtype=torch.int32, device="cuda")
+    sizes[-1] = seqlen_k - (sizes.numel() - 1) * block
     return sizes
 
 
 def reference_mask(inputs):
-    return block_sparse_mask(inputs["idx"], inputs["width"], reference_sizes(inputs), inputs["q"].shape[2], inputs["k"].shape[2], BLOCK, inputs["counts"])
+    return block_sparse_mask(
+        inputs["idx"], inputs["width"], reference_sizes(inputs), inputs["q"].shape[2], inputs["k"].shape[2], inputs["block_size"], inputs["counts"]
+    )
 
 
 def run_forward(ops, inputs, *, kv_splits=1):
@@ -252,7 +256,7 @@ def run_forward(ops, inputs, *, kv_splits=1):
         local["width"],
         local["sizes"],
         local["counts"],
-        sparse_block_size=BLOCK,
+        sparse_block_size=inputs["block_size"],
         allow_empty_block_nums=local["counts"] is not None,
         kv_splits=kv_splits,
     )
@@ -329,6 +333,7 @@ def prepare(ops, inputs, bucket):
         inputs["counts"],
         seqlen_q=inputs["q"].shape[2],
         seqlen_k=inputs["k"].shape[2],
+        sparse_block_size=inputs["block_size"],
         bucket_size_blocks=bucket,
     )
 
@@ -353,7 +358,7 @@ def run_backward(ops, inputs, forward, *, bucket=None, metadata=None):
         local["width"],
         inputs["sizes"] if metadata is not None else local["sizes"],
         inputs["counts"] if metadata is not None else local["counts"],
-        sparse_block_size=BLOCK,
+        sparse_block_size=inputs["block_size"],
         bucket_size_blocks=bucket,
         dq_tensor=buffers["dq"],
         dk_tensor=buffers["dk"],
@@ -397,13 +402,13 @@ def measure_replays(run, stable=(), repeats=8):
     return expected, differing
 
 
-def report(record_property, label, differing):
+def report(record_property, label, differing, *, block_size=BLOCK):
     """Record the measured byte differences: junit properties, the captured output and the run's ``measured`` summary
     (``frost_routing.measured``; a passing test's captured output never reaches the CI job log)."""
     record_property(label, {name: list(counts) for name, counts in differing.items()})
     summary = ", ".join(f"{name}: {counts}" for name, counts in differing.items())
-    print(f"[bsa blk64 determinism] {label}: differing bytes {summary}")
-    frost_routing.measured(f"bsa blk64 {label}", f"differing bytes {summary}")
+    print(f"[bsa blk{block_size} determinism] {label}: differing bytes {summary}")
+    frost_routing.measured(f"bsa blk{block_size} {label}", f"differing bytes {summary}")
 
 
 def skip_by_contract(api, what):
@@ -528,6 +533,120 @@ class TestSm120Cluster:
                 StressCase("sm120-blk64-bf16-split4", graph.replay, dict(result), thread_blocks=4 * 16 * 4, refills_per_launch=3),
                 validation=stress_validation(cluster=4),
             )
+
+
+@pytest.mark.parametrize("block_size", (64, 128), ids=("fprop-bprop-bf16-blk64-d128", "fprop-bprop-bf16-blk128-d128"))
+def test_sm120_prepared_replay_and_batch(record_property, block_size):
+    """Direct dK/dV have one owner per tile. Measure the order-dependent dQ bytes and check every dQ against the reference."""
+    ops = import_bsa(families=(12,), min_cutedsl=(4, 8, 0))
+    shape = dict(batch=2, heads=2, q_blocks=8, kv_blocks=19, width=9, kv_tail=17)
+    problem = make_problem(dtype=torch.bfloat16, **shape, counts="variable", sizes="partial", seed=12019, block_size=block_size)
+    # The full row reaches past the first 16-block matching window, including the physical tail.
+    full_row = torch.arange(shape["kv_blocks"] - problem.width, shape["kv_blocks"], dtype=torch.int32, device="cuda")
+    for sample in problem.samples:
+        sample["idx"][..., 1, :] = full_row
+    inputs = pack(problem, problem.samples)
+    ref_o, ref_lse, ref_dq, ref_dk, ref_dv = attention_reference(
+        inputs["q"], inputs["k"], inputs["v"], reference_mask(inputs), do=inputs["do"], dtype=torch.float64
+    )
+    stable = ("o", "lse", "dk", "dv")
+
+    def run(batch, metadata, expected_dq):
+        assert metadata.direct_kv
+        forward = run_forward(ops, batch)
+        grads = run_backward(ops, batch, forward, metadata=metadata)
+        torch.testing.assert_close(grads["dq"].double(), expected_dq, atol=3e-2, rtol=3e-2)
+        return {**forward, **grads}
+
+    prepared = prepare(ops, inputs, None)
+    expected, differing = measure_replays(lambda: run(inputs, prepared, ref_dq), stable=stable)
+    report(record_property, "sm120 prepared replay", differing, block_size=block_size)
+    for name, ref in (("o", ref_o), ("dk", ref_dk), ("dv", ref_dv)):
+        torch.testing.assert_close(expected[name].double(), ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(expected["lse"].double(), ref_lse, atol=2e-3, rtol=2e-3)
+
+    differing = {name: [] for name in expected}
+    for order in ((0,), (1, 0), (0, 1, 0)):
+        batch = pack(problem, [problem.samples[i] for i in order])
+        actual = run(batch, prepare(ops, batch, None), ref_dq[list(order)])
+        for pos, idx in enumerate(order):
+            got, want = piece(actual, pos), piece(expected, idx)
+            assert_bitwise({k: got[k] for k in stable}, {k: want[k] for k in stable}, f"batch {order}, position {pos}")
+            for name, count in differing_bytes(got, want).items():
+                differing[name].append(count)
+    report(record_property, "sm120 prepared batch invariance", differing, block_size=block_size)
+
+
+def _sm120_single_task(ops, block_size, heads):
+    """One CTA owns each head, so dQ has no competing writers even with repeated TMA stage refills."""
+    blocks = 128 // block_size
+    problem = make_problem(
+        dtype=torch.bfloat16,
+        batch=1,
+        heads=heads,
+        q_blocks=3 * blocks,
+        kv_blocks=blocks,
+        width=blocks,
+        counts="fixed",
+        sizes=None,
+        seed=12020,
+        block_size=block_size,
+    )
+    inputs = pack(problem, problem.samples)
+    if block_size == 64:
+        # Four common Q blocks, then one A-only and one B-only block.
+        inputs["counts"] = torch.full((1, heads, 6), 2, device="cuda", dtype=torch.int32)
+        inputs["counts"][..., -2:] = 1
+        inputs["idx"][..., -2, 0] = 0
+        inputs["idx"][..., -1, 0] = 1
+    forward = run_forward(ops, inputs)
+    metadata = prepare(ops, inputs, None)
+    assert metadata.direct_kv
+
+    def launch():
+        return ops.block_sparse_attention_backward(
+            inputs["do"],
+            inputs["q"],
+            inputs["k"],
+            inputs["v"],
+            forward["o"],
+            forward["lse"],
+            inputs["idx"],
+            inputs["width"],
+            inputs["sizes"],
+            inputs["counts"],
+            sparse_block_size=block_size,
+            metadata=metadata,
+        )
+
+    return inputs, forward, launch
+
+
+@pytest.mark.parametrize("block_size", (64, 128))
+def test_sm120_single_task_golden(block_size):
+    ops = import_bsa(families=(12,), min_cutedsl=(4, 8, 0))
+    inputs, forward, launch = _sm120_single_task(ops, block_size, heads=2)
+    actual = assert_replays(lambda: dict(zip(GRADIENTS, launch())), repeats=4)
+    check_forward_reference(inputs, forward)
+    check_backward_reference(inputs, actual)
+    assert_golden(f"bsa-sm120-blk{block_size}-bprop-bf16-single-task", {**tensors_of(inputs), **forward}, actual)
+
+
+@pytest.mark.parametrize("block_size", (64, 128))
+def test_sm120_single_task_warm_stress(block_size):
+    from warm_stress import StressCase, assert_warm_stress
+
+    ops = import_bsa(families=(12,), min_cutedsl=(4, 8, 0))
+    heads = 256
+    inputs, forward, launch = _sm120_single_task(ops, block_size, heads)
+    check_backward_reference(inputs, dict(zip(GRADIENTS, launch())))
+    with cuda_graph() as graph:
+        with torch.cuda.graph(graph):
+            grads = launch()
+        # The two-stage Q ring consumes 8 common subtiles for blk64, 12 for blk128.
+        assert_warm_stress(
+            StressCase(f"sm120-blk{block_size}-bprop-bf16", graph.replay, dict(grads), thread_blocks=heads, refills_per_launch=6 if block_size == 64 else 10)
+        )
 
 
 class TestBlk64Backward:

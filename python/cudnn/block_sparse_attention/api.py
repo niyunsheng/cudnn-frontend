@@ -512,19 +512,22 @@ def block_sparse_attention_backward(
     it takes ``block_sizes`` and requires ``do_tensor`` to be zero on padding
     rows.  The forward may have run with or without ``kpage``.
 
-    ``metadata`` takes the :class:`BsaBackwardMetadata` that
-    :func:`block_sparse_attention_backward_metadata` built from these metadata
-    tensors (SM90 blk64 only): the backward then launches no metadata kernels.
-    It must describe the same tensors, shapes and ``bucket_size_blocks``;
-    an object built from other metadata, or from these tensors before an
-    in-place change, is rejected with ``ValueError``.
+    SM120 supports BF16 MHA with ``kpage=False``. The default block size of 64
+    requires ``head_dim=128``. With ``sparse_block_size=128``, backward accepts
+    head dimensions 64 and 128. The SM120 forward requires 128, so callers
+    using 64 must supply matching output and LSE from another forward.
+
+    On SM90 blk64 and SM120 blk64/blk128, pass the :class:`BsaBackwardMetadata`
+    from :func:`block_sparse_attention_backward_metadata` as ``metadata`` to skip
+    metadata construction. Reuse the same unmodified sparse tensors, sequence
+    lengths and block size. Omit ``bucket_size_blocks`` or pass the prepared value.
     """
 
     batch, num_q_heads, num_kv_heads, seqlen_q, seqlen_k, head_dim, value_dim = _canonical_shapes(q_tensor, k_tensor, v_tensor, layout)
     arch = _device_arch(q_tensor)
     arch_family = arch // 10
-    if arch_family not in {9, 10, 11}:
-        raise RuntimeError(f"block sparse attention backward requires SM90-SM110, found SM{arch}")
+    if arch_family not in {9, 10, 11, 12}:
+        raise RuntimeError(f"block sparse attention backward requires SM90-SM120, found SM{arch}")
     if q_tensor.dtype != torch.bfloat16:
         raise NotImplementedError("block sparse attention backward requires BF16")
     if num_q_heads != num_kv_heads and kpage is False:
@@ -533,25 +536,27 @@ def block_sparse_attention_backward(
         raise NotImplementedError("block sparse attention backward requires equal QK and V dimensions")
 
     if sparse_block_size is None:
-        sparse_block_size = 64 if arch_family == 9 else 128
+        sparse_block_size = 64 if arch_family in {9, 12} else 128
     if sparse_block_size not in {64, 128}:
         raise ValueError("sparse_block_size must be 64 or 128")
     if kpage is not False:
+        if arch_family == 12:
+            raise NotImplementedError("the KPage backward requires SM90 or SM100/SM103")
         if bucket_size_blocks is not None:
             raise NotImplementedError("kpage does not take bucket_size_blocks; use kpage_prepare_layout(bwd_kv_groups=...)")
         if sparse_block_size != 128:
             raise NotImplementedError("the KPage backward requires sparse_block_size=128 (the blk64 KPage path is forward only)")
         if metadata is not None:
             raise NotImplementedError("metadata (block_sparse_attention_backward_metadata) and kpage are exclusive; a KPageLayout already holds its metadata")
-    if metadata is not None and (arch_family != 9 or sparse_block_size != 64):
-        raise NotImplementedError("block_sparse_attention_backward_metadata serves the SM90 blk64 backward only")
+    if metadata is not None and not ((arch_family == 9 and sparse_block_size == 64) or (arch_family == 12 and sparse_block_size in {64, 128})):
+        raise NotImplementedError("block_sparse_attention_backward_metadata serves the SM90 blk64 backward only (plus SM120 blk64/blk128)")
     if arch_family == 9 and head_dim != 128:
         raise NotImplementedError("SM90 backward requires head_dim=128")
     if sparse_block_size == 64 and head_dim != 128:
         raise NotImplementedError("blk64 backward requires head_dim=128")
     if sparse_block_size == 128 and head_dim not in {64, 128}:
-        raise NotImplementedError("SM100/SM110 blk128 backward requires head_dim=64 or 128")
-    if arch_family != 9 and arch not in (100, 103) and sparse_block_size == 128 and block_sizes is not None and kpage is False:
+        raise NotImplementedError("SM100-SM120 blk128 backward requires head_dim=64 or 128")
+    if arch_family not in {9, 12} and arch not in (100, 103) and sparse_block_size == 128 and block_sizes is not None and kpage is False:
         raise NotImplementedError(f"SM{arch} blk128 backward does not yet support block_sizes; use full physical KV blocks and pass block_sizes=None")
 
     expected_prefix = (
@@ -566,7 +571,7 @@ def block_sparse_attention_backward(
         expected_prefix=expected_prefix,
         num_kv_blocks=(seqlen_k + sparse_block_size - 1) // sparse_block_size,
         device=q_tensor.device,
-        allowed_block_size_ranks=(1,) if arch in (100, 103) and sparse_block_size == 128 else (1, 2),
+        allowed_block_size_ranks=(1, 2, 3) if arch_family == 12 else ((1,) if arch in (100, 103) and sparse_block_size == 128 else (1, 2)),
     )
     if block_sparse_num is None:
         block_sparse_num = int(q2k_block_index.shape[-1])
@@ -574,7 +579,7 @@ def block_sparse_attention_backward(
         _validate_fixed_block_count(
             block_sparse_num,
             q2k_block_index.shape[-1],
-            require_even=arch_family != 9 and sparse_block_size == 128,
+            require_even=arch_family in {10, 11} and sparse_block_size == 128,
         )
 
     expected_lse_shape = (batch, num_q_heads, seqlen_q)
@@ -653,38 +658,34 @@ def block_sparse_attention_backward_metadata(
     sparse_block_size: int = 64,
     bucket_size_blocks: Optional[int] = None,
 ) -> "BsaBackwardMetadata":
-    """Build the metadata of the SM90 blk64 ``block_sparse_attention_backward`` once, for reuse through ``metadata=``.
+    """Prepare reusable metadata for SM90 blk64 or SM120 blk64/blk128 backward.
 
     The positional arguments have the same meaning as in
-    ``block_sparse_attention_backward``.  The backward's metadata kernels
-    (the bucketed K-to-Q CSR build and, on the paired-KV path, the pair
-    bitsets, matching, refinement and partitioned CSR) depend on these tensors
-    and on ``seqlen_q`` / ``seqlen_k`` only, never on Q/K/V/dO, so a mask that
-    serves several backward passes (every layer of a training step, or the
-    backward of the forward that has just been launched) pays for them once,
-    off the backward's critical path.  The kernels run on the current stream
-    of the metadata's device and nothing synchronizes the host, so the call
-    can be issued on a side stream while the forward runs; order the stream
-    that runs the backward after it with an event as usual.  The backward
-    records the object's tensors on its own stream when it consumes them, so
-    the object may be released as soon as that call returns, even when it
-    was built on another stream.
+    ``block_sparse_attention_backward``. Pass ``sparse_block_size=128`` to both
+    calls for SM120 blk128. The K-to-Q CSR and any pairing or scheduling
+    data can be reused across backward calls with different Q/K/V/dO values
+    and the same sparse pattern.
 
-    The returned :class:`BsaBackwardMetadata` fixes the batch, the heads, the
-    sequence lengths and ``bucket_size_blocks`` (``None`` selects the SM90
-    default, as in the backward) and remembers the storage, shape, strides
-    and in-place version counters of the metadata tensors, which it keeps
-    alive.  ``block_sparse_attention_backward(..., metadata=obj)`` requires
-    the same tensors unchanged and rejects anything else with ``ValueError``;
-    rebuild the object after an in-place change of the metadata.  Only
-    ``sparse_block_size=64`` on SM90 is served.
+    Preparation uses the current stream on the metadata device without a
+    host synchronization. If preparing on a side stream, use an event to
+    order backward after preparation. Backward records the tensors it reads
+    on its own stream, so the object can be released when the call returns.
+
+    The returned :class:`BsaBackwardMetadata` fixes the batch size, head count,
+    sequence lengths, sparse block size and bucket size. ``bucket_size_blocks=None``
+    selects the backend default at preparation time. The object keeps the sparse
+    tensors alive and records their storage, shape, strides and version counters.
+    A mismatch raises ``ValueError``. Rebuild after changing the sparse pattern.
     """
     if not isinstance(q2k_block_index, torch.Tensor) or not q2k_block_index.is_cuda:
         raise ValueError("q2k_block_index must be a CUDA tensor")
     arch = _device_arch(q2k_block_index)
-    if arch // 10 != 9 or sparse_block_size != 64:
+    arch_family = arch // 10
+    if sparse_block_size not in {64, 128}:
+        raise ValueError("sparse_block_size must be 64 or 128")
+    if not ((arch_family == 9 and sparse_block_size == 64) or (arch_family == 12 and sparse_block_size in {64, 128})):
         raise NotImplementedError(
-            f"block_sparse_attention_backward_metadata serves the SM90 blk64 backward only (sparse_block_size=64); found SM{arch}, {sparse_block_size}"
+            f"block_sparse_attention_backward_metadata serves the SM90 blk64 backward only (plus SM120 blk64/blk128); found SM{arch}, {sparse_block_size}"
         )
     if seqlen_q < 1 or seqlen_k < 1:
         raise ValueError(f"seqlen_q and seqlen_k must be positive, got {seqlen_q} and {seqlen_k}")
@@ -699,7 +700,7 @@ def block_sparse_attention_backward_metadata(
         expected_prefix=expected_prefix,
         num_kv_blocks=(seqlen_k + sparse_block_size - 1) // sparse_block_size,
         device=q2k_block_index.device,
-        allowed_block_size_ranks=(1, 2),
+        allowed_block_size_ranks=(1, 2, 3) if arch_family == 12 else (1, 2),
     )
     if block_sparse_num is None:
         block_sparse_num = int(q2k_block_index.shape[-1])
@@ -708,6 +709,18 @@ def block_sparse_attention_backward_metadata(
 
     with torch.cuda.device(q2k_block_index.device):
         from . import _interface
+
+        if arch_family == 12:
+            return _interface.sm120_prepare_backward(
+                q2k_block_index,
+                block_sparse_num,
+                block_sizes,
+                q2k_block_nums,
+                seqlen_q=seqlen_q,
+                seqlen_k=seqlen_k,
+                sparse_block_size=sparse_block_size,
+                bucket_size_blocks=bucket_size_blocks,
+            )
 
         return _interface.sm90_blk64_prepare_backward(
             q2k_block_index,

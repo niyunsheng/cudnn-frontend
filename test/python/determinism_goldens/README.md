@@ -4133,7 +4133,9 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
 | `test_custom_reduction_determinism.py` | `pygraph.custom_reduction`: finite Torch-rule argmax/argmin and direct ADD body | INT32 index projection for FP16/BF16/FP32 values; FP32 sum output | — (no custom-reduction backward entry point) |
 | `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestBlk64Forward`, `TestBlk64Backward`) | `block_sparse_attention_forward`, `block_sparse_attention_backward`, `block_sparse_attention_backward_metadata` with `sparse_block_size=64` (SM90 blk64 kernels; the SM100/SM103 blk64 path through the same API) | O, LSE (BF16, FP16; SM100/SM103: BF16) | dQ, dK, dV (BF16; bytes measured on every route, asserted only for the prepared regular route's dK/dV; order-free golden patterns) |
-| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestSm120Cluster`) | `block_sparse_attention_forward`, SM120 blk64, `kv_splits=4` | O and LSE, BF16 replay and batch invariance | Unsupported on SM120 |
+| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestSm120Cluster`) | `block_sparse_attention_forward`, SM120 blk64, `kv_splits=4` | O and LSE, BF16 replay and batch invariance | Forward-only test |
+| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`test_sm120_prepared_replay_and_batch`) | SM120 BF16, blk64 and blk128, prepared metadata | O and LSE replay and batch invariance | Check dK and dV replay and compare dQ against a reference |
+| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`test_sm120_single_task_*`) | SM120 BF16, blk64 and blk128, one task per head | O and LSE used by backward | Gradient replay, golden comparison and warm stress |
 | `sdpa/frost/test_sdpa_fwd_d128_sm90_determinism.py` | the SM90 D128 template (`SdpaFwdDslSm90`, the 128 x 128 tile pinned) | O, Stats | none (forward-only template; no backward) |
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
 | `sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py` | `pygraph.sdpa_mxfp8(causal_exclude_own_block=32)` (SM100/SM103 MXFP8 D128 FROST kernel) | BF16 O, FP32 Stats | — (the option is forward-only) |
@@ -6960,7 +6962,7 @@ rows, invalid indices outside the active lists and a 47-token KV tail. It checks
 both O and LSE against FP32 masked attention, then compares bytes across fresh
 allocations, concurrent work, reordering, duplication and changed neighbors.
 The small golden uses partial blocks and the same four-way reduction order.
-No single-CTA golden changed. SM120 BSA backward is unsupported.
+This section covers forward only.
 
 From `test/python`, run
 `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m L0 -q -rs block_sparse_attention/cutedsl/test_BSA_determinism.py::TestSm120Cluster`.
@@ -9590,10 +9592,8 @@ python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determin
 
 ### Block-sparse attention blk64: 30 cases
 
-The suite lives in `block_sparse_attention/cutedsl/test_BSA_determinism.py`
-and is collected separately from the 330-case attention set above
-(`pytest -m L0 block_sparse_attention/cutedsl/test_BSA_determinism.py --collect-only -q`
-lists 30 node IDs). It drives the public `block_sparse_attention_forward`,
+The SM90 and SM100/SM103 subset of `block_sparse_attention/cutedsl/test_BSA_determinism.py`
+is selected with `-k "TestBlk64Forward or TestBlk64Backward"`. It drives the public `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
 entry points with `sparse_block_size=64`: the SM90 blk64 kernels, and the
 SM100/SM103 blk64 path through the same API. Head dimension 128, MHA, BHSD.
@@ -9625,11 +9625,10 @@ blocks, ten-block lists, a 47-token KV tail marked by `block_sizes`).
 
 On SM100/SM103 the nine FP16 forward cases (four replay, four batch, the
 golden) and the four prepared-route cases skip by contract: the blk64 forward
-there serves BF16 only, and `block_sparse_attention_backward_metadata` serves
-SM90 only. Each skip is gated on the API itself (`skip_by_contract`): the case
-first makes a tiny FP16 forward call or prepare call and requires the
-documented rejection (`NotImplementedError` naming BF16, or the SM90-only
-clause); a call the API accepts fails the case, so a widened contract cannot
+there serves BF16 only, and prepared metadata is unavailable on SM100/SM103.
+Each skip is gated on the API itself (`skip_by_contract`). The case first makes a
+tiny FP16 forward call or prepare call and requires the documented rejection.
+A call the API accepts fails the case, so a widened contract cannot
 keep skipping silently while the support page goes stale.
 
 Known gap, stated rather than tolerated: the backward reduce-adds dQ in FP32

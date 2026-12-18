@@ -29,8 +29,9 @@ from block_sparse_attention.cutedsl.bsa_utils import (
 
 pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
-BACKWARD_FAMILIES = (9, 10, 11)
+BACKWARD_FAMILIES = (9, 10, 11, 12)
 SM90_BLK128 = "the native SM90 blk128 kernels are under test"
+SM120_BWD = "the native SM120 backward kernels are under test"
 
 
 # ---- every architecture
@@ -170,7 +171,7 @@ def test_blk64_buckets_and_dkv_workspace(
         block_sizes,
         sparse_block_size=64,
         softmax_scale=softmax_scale,
-        **({} if major == 9 else {"use_clc": False}),
+        **({} if major in (9, 12) else {"use_clc": False}),
         q2k_block_nums=counts,
     )
     backward = ops.block_sparse_attention_backward(
@@ -194,8 +195,8 @@ def test_blk64_buckets_and_dkv_workspace(
     assert backward["dq_tensor"].data_ptr() == dq.data_ptr()
     assert backward["dk_tensor"].data_ptr() == dk.data_ptr()
     assert backward["dv_tensor"].data_ptr() == dv.data_ptr()
-    # Paired and residual tasks share FP32 accumulation even with a single Q group.
-    expect_dkv_workspace = variable_counts or bucket_size_blocks == 1 or seqlen_k % block_size != 0
+    # Paired and residual tasks on SM90/SM100 share FP32 accumulation; SM120 Two-Phase blk64 writes direct dK/dV whenever single-group.
+    expect_dkv_workspace = (bucket_size_blocks == 1) if major == 12 else (variable_counts or bucket_size_blocks == 1 or seqlen_k % block_size != 0)
     assert workspace_modes == [expect_dkv_workspace]
     torch.testing.assert_close(backward["dq_tensor"].float(), dq_ref, atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(backward["dk_tensor"].float(), dk_ref, atol=3e-2, rtol=3e-2)
@@ -1140,3 +1141,372 @@ def test_sm100_blk128_auto_bucket_cache_transitions():
         expected_dv[:, 0] = blocks * 128
         for actual, expected in ((out, torch.full_like(q, 2)), (dq, torch.zeros_like(q)), (dk, torch.zeros_like(k)), (dv, expected_dv)):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+# ---- SM120 blk64 and blk128
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pattern", ["all_common", "mixed_overlap", "disjoint", "duplicates"])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+def test_sm120_blk64_two_phase_common_residual_and_duplicates(pattern, layout):
+    """Exercise Phase 1 (128-row fused Common Q) and Phase 2 (64-row dual Residual Q), duplicate edges, and signed scales."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    torch.manual_seed(12064)
+    batch, heads, sq, sk, dim = 1, 2, 323, 389, 128
+    nq, nk = (sq + 63) // 64, (sk + 63) // 64
+    q = torch.randn((batch, heads, sq, dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((batch, heads, sk, dim), device="cuda", dtype=torch.bfloat16)
+    v, do = torch.randn_like(k), torch.randn_like(q)
+
+    if pattern == "duplicates":
+        indices = torch.tensor([0, 2, 4, nk - 1], device="cuda", dtype=torch.int32).view(1, 1, 1, 4).expand(batch, heads, nq, 4).contiguous()
+        indices[:, :, 1, 1] = indices[:, :, 1, 0]
+        counts = torch.full((batch, heads, nq), 4, device="cuda", dtype=torch.int32)
+        multiplicity = torch.zeros((batch, heads, sq, sk), device="cuda", dtype=torch.float32)
+        for h in range(heads):
+            for qi in range(nq):
+                for kv in indices[0, h, qi].tolist():
+                    multiplicity[0, h, qi * 64 : min(sq, (qi + 1) * 64), kv * 64 : min(sk, (kv + 1) * 64)] += 1
+        mask = multiplicity.log()
+        sizes = None
+    else:
+        indices = torch.zeros((batch, heads, nq, nk), device="cuda", dtype=torch.int32)
+        counts = torch.zeros((batch, heads, nq), device="cuda", dtype=torch.int32)
+        for h in range(heads):
+            for qi in range(nq):
+                if pattern == "all_common":
+                    row_ids = list(range(nk))
+                elif pattern == "disjoint":
+                    row_ids = [kv for kv in range(nk) if (kv % 2) == (qi % 2)]
+                else:
+                    row_ids = [] if (h == 0 and qi == 2) else [(qi + s) % nk for s in range(4)]
+                indices[0, h, qi, : len(row_ids)] = torch.tensor(row_ids, device="cuda", dtype=torch.int32)
+                counts[0, h, qi] = len(row_ids)
+        sizes = torch.tensor([64, 41, 64, 19, 64, 64, sk - (nk - 1) * 64][:nk], device="cuda", dtype=torch.int32)
+        mask = block_sparse_mask(indices, nk, sizes, sq, sk, 64, counts)
+
+    qin, kin, vin, din = tuple(t.transpose(1, 2).contiguous() for t in (q, k, v, do)) if layout == "bshd" else (q, k, v, do)
+    for scale, bucket in ((dim**-0.5, None), (dim**-0.5, 2), (0.0, 2), (-(dim**-0.5), None)):
+        ref_o, ref_lse, *ref_grads = attention_reference(q, k, v, mask, scale, do=do, dtype=torch.float64)
+        if scale > 0:
+            out, lse = ops.block_sparse_attention_forward(
+                qin,
+                kin,
+                vin,
+                indices,
+                q2k_block_nums=counts,
+                block_sizes=sizes,
+                softmax_scale=scale,
+                sparse_block_size=64,
+                layout=layout,
+                allow_empty_block_nums=True,
+            )
+        else:
+            out = (ref_o.transpose(1, 2) if layout == "bshd" else ref_o).to(q.dtype).contiguous()
+            lse = ref_lse.float().contiguous()
+        grads = ops.block_sparse_attention_backward(
+            din,
+            qin,
+            kin,
+            vin,
+            out,
+            lse,
+            indices,
+            q2k_block_nums=counts,
+            block_sizes=sizes,
+            softmax_scale=scale,
+            sparse_block_size=64,
+            layout=layout,
+            bucket_size_blocks=bucket,
+        )
+        for got, expected in zip(grads, ref_grads):
+            got_bhsd = got.transpose(1, 2) if layout == "bshd" else got
+            torch.testing.assert_close(got_bhsd.double(), expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size,dim", [(64, 128), (128, 128), (128, 64)])
+@pytest.mark.parametrize("bucket", [None, 2])
+def test_sm120_dq_panel_layout(block_size, dim, bucket):
+    """Check every dQ coordinate, including the single row in the last 32-row tile."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    torch.manual_seed(120328)
+    sq = 2 * block_size + 33
+    q = torch.zeros((1, 1, sq, dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.eye(dim, device="cuda", dtype=q.dtype).repeat(128 // dim, 1).view(1, 1, 128, dim)
+    v = k.clone()
+
+    # Q=0 gives uniform probabilities over active keys. With K=V a repeated
+    # identity, opposite signs in adjacent dO columns make dot(O, dO) zero.
+    # The exact gradients are then dQ=O*dO, dK=0 and dV=P.T@dO.
+    x = torch.randint(-8, 9, (1, 1, sq, dim // 2), device="cuda").to(q.dtype)
+    do = torch.stack((x, -x), dim=-1).flatten(-2)
+    active = torch.ones((1, 1, sq, 128), device="cuda")
+    if block_size == 64:
+        # A common query block, then one residual query block per KV side.
+        ids = torch.tensor([[0, 1], [0, 1], [1, 0]], device="cuda", dtype=torch.int32).view(1, 1, 3, 2)
+        counts = torch.tensor([2, 1, 1], device="cuda", dtype=torch.int32).view(1, 1, 3)
+        active[:, :, 64:128, 64:] = 0
+        active[:, :, 128:, :64] = 0
+    else:
+        ids = torch.zeros((1, 1, 3, 1), device="cuda", dtype=torch.int32)
+        counts = None
+    length = active.sum(dim=-1)
+    prob = active / length.unsqueeze(-1)
+    out = (prob @ v.float()).to(q.dtype)
+
+    dq, dk, dv = ops.block_sparse_attention_backward(
+        do, q, k, v, out, length.log(), ids, q2k_block_nums=counts, softmax_scale=1.0, sparse_block_size=block_size, bucket_size_blocks=bucket
+    )
+    torch.testing.assert_close(dq, out * do, atol=0, rtol=0)
+    torch.testing.assert_close(dk, torch.zeros_like(k), atol=0, rtol=0)
+    torch.testing.assert_close(dv, (prob.transpose(-1, -2) @ do.float()).to(v.dtype), atol=0, rtol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dim,sizes_rank,bucket", [(128, 1, None), (128, 3, 2), (64, 2, None), (64, 1, 1)])
+def test_sm120_blk128_head_dims_partial_blocks_and_strided(dim, sizes_rank, bucket):
+    """SM120 blk128 backward across head_dim in {64, 128}, block_sizes ranks 1..3, strided metadata and empty rows."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    torch.manual_seed(12128 + dim + sizes_rank)
+    batch, heads, sq, sk = 2, 2, 261, 391
+    nq, nk = (sq + 127) // 128, (sk + 127) // 128
+    q = torch.randn((batch, heads, sq, dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((batch, heads, sk, dim), device="cuda", dtype=torch.bfloat16)
+    v, do = torch.randn_like(k), torch.randn_like(q)
+    indices = torch.arange(nk, device="cuda", dtype=torch.int32).view(1, 1, 1, nk).expand(batch, heads, nq, nk).contiguous()
+    counts = torch.tensor([nk, 0, 2][:nq], device="cuda", dtype=torch.int32).view(1, 1, nq).expand(batch, heads, nq).contiguous()
+    base_sizes = torch.tensor([128, 73, 19, sk - (nk - 1) * 128][:nk], device="cuda", dtype=torch.int32)
+    if sizes_rank == 1:
+        sizes = torch.stack((base_sizes, torch.zeros_like(base_sizes)), dim=1)[:, 0]  # strided 1D view
+    elif sizes_rank == 2:
+        sizes = base_sizes.unsqueeze(0).expand(batch, nk).contiguous()
+    else:
+        sizes = base_sizes.view(1, 1, nk).expand(batch, heads, nk).contiguous()
+
+    mask = block_sparse_mask(indices, nk, base_sizes, sq, sk, 128, counts)
+    ref_o, ref_lse, *ref_grads = attention_reference(q, k, v, mask, do=do, dtype=torch.float64)
+    if dim == 128:
+        out, lse = ops.block_sparse_attention_forward(
+            q, k, v, indices, q2k_block_nums=counts, block_sizes=sizes, sparse_block_size=128, allow_empty_block_nums=True
+        )
+    else:
+        out = ref_o.to(q.dtype).contiguous()
+        lse = ref_lse.float().contiguous()
+    dest = tuple(torch.full_like(t, 13.0) for t in (q, k, v))
+    grads = ops.block_sparse_attention_backward(
+        do,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        indices,
+        q2k_block_nums=counts,
+        block_sizes=sizes,
+        dq_tensor=dest[0],
+        dk_tensor=dest[1],
+        dv_tensor=dest[2],
+        sparse_block_size=128,
+        bucket_size_blocks=bucket,
+    )
+    for got, expected in zip(grads, ref_grads):
+        torch.testing.assert_close(got.double(), expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size", [64, 128], ids=["blk64", "blk128"])
+def test_sm120_graph_replay_mutable_metadata_no_host_sync(block_size):
+    """CUDA Graph capture and replay with mutable counts/block_sizes, no host sync, and compile-cache reuse."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    from cudnn.block_sparse_attention import _interface as native
+
+    torch.manual_seed(12999 + block_size)
+    b, h, nq, nk, dim = 1, 2, 4, 4, 128
+    sq, sk = nq * block_size, nk * block_size
+    q = torch.randn((b, h, sq, dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((b, h, sk, dim), device="cuda", dtype=torch.bfloat16)
+    v, do = torch.randn_like(k), torch.randn_like(q)
+    ids = torch.arange(nk, device="cuda", dtype=torch.int32).view(1, 1, 1, nk).expand(b, h, nq, nk).contiguous()
+    counts = torch.full((b, h, nq), 3, device="cuda", dtype=torch.int32)
+    sizes = torch.full((nk,), block_size, device="cuda", dtype=torch.int32)
+    dest = tuple(torch.empty_like(t) for t in (q, k, v))
+
+    def step():
+        f = ops.block_sparse_attention_forward(
+            q, k, v, ids, nk, block_sizes=sizes, q2k_block_nums=counts, sparse_block_size=block_size, allow_empty_block_nums=True
+        )
+        g = ops.block_sparse_attention_backward(
+            do,
+            q,
+            k,
+            v,
+            f["o_tensor"],
+            f["lse_tensor"],
+            ids,
+            nk,
+            block_sizes=sizes,
+            q2k_block_nums=counts,
+            dq_tensor=dest[0],
+            dk_tensor=dest[1],
+            dv_tensor=dest[2],
+            sparse_block_size=block_size,
+        )
+        return f, g
+
+    step()
+    torch.cuda.synchronize()
+    cache_before = len(native._bsa_attn_bwd_sm120.compile_cache)
+    with cuda_graph() as graph:
+        with torch.cuda.graph(graph):
+            f_cap, g_cap = step()
+        counts.zero_()
+        for t in dest:
+            t.fill_(19.0)
+        with no_host_sync():
+            graph.replay()
+        assert all(torch.count_nonzero(t) == 0 for t in g_cap)
+
+        counts.fill_(2)
+        sizes.copy_(torch.tensor([block_size, block_size // 2, 17, block_size], device="cuda", dtype=torch.int32))
+        with no_host_sync():
+            graph.replay()
+        mask = block_sparse_mask(ids, nk, sizes, sq, sk, block_size, counts)
+        _, _, *ref_grads = attention_reference(q, k, v, mask, do=do, dtype=torch.float64)
+        for got, expected in zip(g_cap, ref_grads):
+            torch.testing.assert_close(got.double(), expected, atol=3e-2, rtol=3e-2)
+    assert len(native._bsa_attn_bwd_sm120.compile_cache) == cache_before
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size", [64, 128], ids=["blk64", "blk128"])
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+def test_sm120_prepared_backward_metadata(block_size, layout):
+    """SM120 block_sparse_attention_backward_metadata skips all CSR/matching/sort kernels and replays in CUDA graphs."""
+    from torch.profiler import ProfilerActivity, profile
+
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    torch.manual_seed(20261217 + block_size)
+    b, h, nq, nk, width, d = 2, 3, 9, 11, 5, 128
+    sq, sk = nq * block_size - 19, nk * block_size - 23
+    q = torch.randn((b, h, sq, d), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((b, h, sk, d), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    do = torch.randn_like(q)
+
+    centers = (torch.arange(nq, device="cuda") * nk // nq).clamp(max=nk - width)
+    ids = (centers[:, None] + torch.arange(width, device="cuda")).expand(b, h, nq, width).int().contiguous()
+    counts = torch.randint(1, width + 1, (b, h, nq), device="cuda", dtype=torch.int32)
+    counts[:, :, ::4] = 0
+    sizes = torch.randint(1, block_size + 1, (b, h, nk), device="cuda", dtype=torch.int32)
+    sizes[..., ::3] = block_size
+    sizes[..., -1].clamp_(max=sk - (nk - 1) * block_size)
+
+    mask = block_sparse_mask(ids, width, sizes, sq, sk, block_size, counts)
+    _, _, *ref_grads = attention_reference(q, k, v, mask, do=do, dtype=torch.float64)
+
+    if layout == "bshd":
+        q_in, k_in, v_in, do_in = (t.transpose(1, 2).contiguous() for t in (q, k, v, do))
+    else:
+        q_in, k_in, v_in, do_in = q, k, v, do
+
+    kwargs = dict(block_sparse_num=width, block_sizes=sizes, q2k_block_nums=counts, sparse_block_size=block_size, layout=layout)
+    fwd = ops.block_sparse_attention_forward(q_in, k_in, v_in, ids, **kwargs, allow_empty_block_nums=True)
+    o_in, lse = fwd["o_tensor"], fwd["lse_tensor"]
+
+    prepared = ops.block_sparse_attention_backward_metadata(
+        ids, width, sizes, counts, seqlen_q=sq, seqlen_k=sk, sparse_block_size=block_size, bucket_size_blocks=5
+    )
+    default_grads = ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids, **kwargs, bucket_size_blocks=5)
+    meta_grads = ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids, **kwargs, metadata=prepared)
+
+    for got_meta, got_def, expected in zip(meta_grads, default_grads, ref_grads):
+        gm = got_meta.transpose(1, 2) if layout == "bshd" else got_meta
+        gd = got_def.transpose(1, 2) if layout == "bshd" else got_def
+        torch.testing.assert_close(gm.double(), expected, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(gm.float(), gd.float(), atol=1e-2, rtol=1e-2)
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids, **kwargs, metadata=prepared)
+        torch.cuda.synchronize()
+    knames = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    forbidden = ("count_edges", "offsets_kernel", "scatter_q_indices", "match_and_partition", "sort_blk64_pairs", "sort_k2q", "sort_lpt_tasks")
+    assert not any(any(f in n for f in forbidden) for n in knames), knames
+
+    with no_host_sync():
+        warm = ops.block_sparse_attention_backward_metadata(
+            ids, width, sizes, counts, seqlen_q=sq, seqlen_k=sk, sparse_block_size=block_size, bucket_size_blocks=5
+        )
+        ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids, **kwargs, metadata=warm)
+
+    with cuda_graph() as graph:
+        with torch.cuda.graph(graph):
+            cap = ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids, **kwargs, metadata=prepared)
+        do_in.mul_(0.5)
+        graph.replay()
+        torch.cuda.synchronize()
+        for got, orig in zip(cap, meta_grads):
+            torch.testing.assert_close(got.float(), orig.float() * 0.5, atol=1e-2, rtol=1e-2)
+
+    with pytest.raises(ValueError, match="different q2k_block_index"):
+        ops.block_sparse_attention_backward(do_in, q_in, k_in, v_in, o_in, lse, ids.clone(), **kwargs, metadata=prepared)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size", [64, 128], ids=["blk64", "blk128"])
+def test_sm120_backward_ignores_extreme_finite_kv_padding(block_size):
+    """A dot product with padded V would overflow FP32 before a zero probability could mask it."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    q = torch.zeros((1, 1, 3 * block_size, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.ones((1, 1, 2 * block_size, 128), device="cuda", dtype=q.dtype)
+    v = torch.full_like(k, 2.0**126)
+    v[:, :, ::block_size] = 0
+    # The first Q block sees both valid tokens. Each remaining Q block sees only one.
+    ids = torch.tensor([[0, 1], [0, 1], [1, 0]], device="cuda", dtype=torch.int32).view(1, 1, 3, 2)
+    counts = torch.tensor([2, 1, 1], device="cuda", dtype=torch.int32).view(1, 1, 3)
+    sizes = torch.ones(2, device="cuda", dtype=torch.int32)
+    kwargs = dict(block_sizes=sizes, q2k_block_nums=counts, sparse_block_size=block_size)
+    out, lse = ops.block_sparse_attention_forward(q, k, v, ids, **kwargs)
+    dq, dk, dv = ops.block_sparse_attention_backward(torch.ones_like(q), q, k, v, out, lse, ids, **kwargs)
+    expected_dv = torch.zeros_like(v)
+    expected_dv[:, :, ::block_size] = block_size + block_size // 2
+    for actual, expected in ((out, torch.zeros_like(q)), (dq, torch.zeros_like(q)), (dk, torch.zeros_like(k)), (dv, expected_dv)):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size", [64, 128], ids=["blk64", "blk128"])
+def test_sm120_backward_preserves_large_head_indices(block_size):
+    """Every head owns one token, including heads beyond the signed and unsigned 12-bit boundaries."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    heads = 4097
+    zeros = torch.zeros((1, heads, 1, 128), device="cuda", dtype=torch.bfloat16)
+    do = torch.ones_like(zeros)
+    lse = torch.zeros((1, heads, 1), device="cuda", dtype=torch.float32)
+    ids = torch.zeros((1, heads, 1, 1), device="cuda", dtype=torch.int32)
+    sizes = torch.ones(1, device="cuda", dtype=torch.int32)
+    kwargs = dict(block_sizes=sizes, sparse_block_size=block_size)
+    prepared = ops.block_sparse_attention_backward_metadata(ids, seqlen_q=1, seqlen_k=1, **kwargs)
+    for metadata in (None, prepared):
+        # A skipped head must be distinguishable from a correctly written zero gradient.
+        dest = {name: torch.full_like(zeros, 13) for name in ("dq_tensor", "dk_tensor", "dv_tensor")}
+        grads = ops.block_sparse_attention_backward(do, zeros, zeros, zeros, zeros, lse, ids, metadata=metadata, **kwargs, **dest)
+        for actual, expected in zip(grads, (zeros, zeros, do)):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block_size", [64, 128], ids=["blk64", "blk128"])
+def test_sm120_prepare_backward_exceeds_grid_y_limit(block_size):
+    """64 heads and 1024 Q groups fit individually in grid.y, but their product exceeds 65535."""
+    ops = import_bsa(families=(12,), reason=SM120_BWD)
+    heads, groups = 64, 1024
+    ids = torch.zeros((1, heads, groups, 1), device="cuda", dtype=torch.int32)
+    prepared = ops.block_sparse_attention_backward_metadata(
+        ids, seqlen_q=groups * block_size, seqlen_k=block_size, sparse_block_size=block_size, bucket_size_blocks=1
+    )
+    torch.cuda.current_stream().synchronize()
+    assert (prepared.num_heads, prepared.num_q_groups, prepared.bucket_size_blocks) == (heads, groups, 1)
+    assert prepared.sparse_block_size == block_size
